@@ -115,7 +115,12 @@ The main thread's loop (or a test) runs the queue:
 - A loop that sleeps until something happens installs `Task.setWaker(wake)`,
   called from any thread, and sleeps no longer than `Task.nextDue()`. A wake
   stands until the next drain, so a burst of work calls the waker once. A loop
-  that never sleeps needs neither.
+  that never sleeps needs neither. `Task.nextDue()` costs no scan: the
+  earliest timer is kept as timers are set (and found again when the clock
+  is set back past where it was found).
+- A loop that acts only when something changed reads
+  `Task.ranInLastDrain()` after the drain: zero when it ran nothing
+  (a drain called from inside one runs nothing).
 - As the loop ends, `Task.setWaker(null)` and `Task.discardQueued()`.
 - Tests wait on `Task.pending()`.
 

@@ -218,6 +218,16 @@ pub const Task = struct {
         _ = Self.spawnReaper(io);
     }
 
+    /// How many pieces of work the last `drain` ran (those dropped not
+    /// counted): zero when it ran nothing, so a loop that acts only when
+    /// something changed can tell a pass whose drain changed nothing. On the
+    /// main thread, after `drain`.
+    ///
+    /// - Returns: the count.
+    pub fn ranInLastDrain() usize {
+        return mod.TaskQueue.shared().ranInLastDrain();
+    }
+
     /// Sets the clock timers are due by (`Task.main` with `.after_ms`): the
     /// pass's time, set by the loop each pass before `drain`.
     ///
@@ -989,4 +999,72 @@ test "task: every shape takes a delay or none, a callback bare or labeled" {
     Task.setTime(10);
     Task.drain();
     try std.testing.expectEqual(@as(usize, 2), mod.TaskFixture.calls);
+}
+
+test "task: the earliest timer is kept as timers are set, and found again once it is dropped" {
+    mod.TaskFixture.reset();
+    defer Task.setTime(0);
+    Task.setTime(1000);
+    const late = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 300 });
+    const soon = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 100 });
+    try std.testing.expectEqual(@as(?u64, 1100), Task.nextDue());
+    // The earliest dropped: the next one is reported, not the dropped one.
+    soon.cancel();
+    try std.testing.expectEqual(@as(?u64, 1300), Task.nextDue());
+    // A later one dropped leaves the earliest as it is.
+    const later = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 500 });
+    later.cancel();
+    try std.testing.expectEqual(@as(?u64, 1300), Task.nextDue());
+    late.cancel();
+    try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
+}
+
+test "task: the earliest timer passed without a drain is not reported, the next one is" {
+    mod.TaskFixture.reset();
+    defer Task.setTime(0);
+    Task.setTime(0);
+    _ = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 10 });
+    _ = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 20 });
+    try std.testing.expectEqual(@as(?u64, 10), Task.nextDue());
+    // Due and not yet drained: the drain runs it; the loop waits for the next.
+    Task.setTime(15);
+    try std.testing.expectEqual(@as(?u64, 20), Task.nextDue());
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 1), mod.TaskFixture.calls);
+    try std.testing.expectEqual(@as(?u64, 20), Task.nextDue());
+    Task.setTime(20);
+    Task.drain();
+    try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
+}
+
+test "task: a drain reports how many pieces of work it ran, dropped ones not counted" {
+    mod.TaskFixture.reset();
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 0), Task.ranInLastDrain());
+    var marker: u8 = 0;
+    Task.main(.{ .context = null, .function = mod.TaskFixture.count });
+    Task.main(.{ .context = null, .function = mod.TaskFixture.count });
+    Task.main(.{ .context = @as(?*anyopaque, &marker), .function = mod.TaskFixture.count });
+    Task.forget(&marker);
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 2), Task.ranInLastDrain());
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 0), Task.ranInLastDrain());
+}
+
+test "task: a clock set back makes a timer it passed due again, and reported" {
+    mod.TaskFixture.reset();
+    defer Task.setTime(0);
+    Task.setTime(1000);
+    const timer = Task.main(.{ .callback = .{ .context = null, .function = mod.TaskFixture.count }, .after_ms = 500 });
+    Task.setTime(2000);
+    // Passed and not drained: the drain runs it, nothing to wait for.
+    try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
+    Task.setTime(0);
+    try std.testing.expectEqual(@as(?u64, 1500), Task.nextDue());
+    timer.cancel();
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
 }

@@ -45,6 +45,22 @@ pub const TaskQueue = struct {
     /// How many timers `entries` holds, so `nextDue` and `beginDraining`
     /// pass over a queue with none at once.
     timer_count: usize = 0,
+    /// The earliest due time of the timers queued, kept as timers are set,
+    /// so `nextDue` answers without a scan; null for none. Those already due
+    /// at the last scan are left out; one set due at once may be it, and
+    /// `nextDue` scans again once it has passed. A drain recomputes it from
+    /// the timers it keeps.
+    earliest_due_ms: ?u64 = null,
+    /// Set when a timer due at `earliest_due_ms` is dropped, so the next
+    /// `nextDue` scans for the earliest again rather than report it.
+    earliest_stale: bool = false,
+    /// The clock's time `earliest_due_ms` was found at: a clock set back
+    /// past it (a test rewinding) makes a passed timer due again, so the
+    /// next `nextDue` scans again.
+    earliest_found_ms: u64 = 0,
+    /// How many entries the last drain ran (dropped ones not counted): the
+    /// main thread's alone.
+    last_ran: usize = 0,
     /// The last timer id handed out.
     next_timer: u64 = 0,
     /// The queuing order the next entry takes (`TaskEntry.sequence`).
@@ -165,6 +181,7 @@ pub const TaskQueue = struct {
             for (self.queuedLocked()) |queued| for (queued) |*entry| {
                 if (entry.timer != timer or entry.removed.load(.monotonic)) continue;
                 entry.removed.store(true, .monotonic);
+                self.noteDroppedLocked(entry);
                 break :mark entry.drop != null;
             };
             break :mark false;
@@ -196,14 +213,26 @@ pub const TaskQueue = struct {
     pub fn nextDue(self: *Self) ?u64 {
         self.lock.lock();
         defer self.lock.unlock();
-        var earliest: ?u64 = if (self.reapStalledLocked()) self.reap_progress_ms +| Self.reap_stall_ms else null;
+        const earliest: ?u64 = if (self.reapStalledLocked()) self.reap_progress_ms +| Self.reap_stall_ms else null;
         if (self.timer_count == 0) return earliest;
         const now_ms = self.now_ms.load(.monotonic);
-        for (self.entries.items) |*entry| {
-            if (entry.removed.load(.monotonic) or entry.due_ms <= now_ms) continue;
-            if (earliest == null or entry.due_ms < earliest.?) earliest = entry.due_ms;
-        }
-        return earliest;
+        // Kept as timers are set: scanned again only when the one it names
+        // was dropped or has come due since (a drain not yet run), or the
+        // clock was set back past where it was found.
+        const passed = self.earliest_due_ms != null and self.earliest_due_ms.? <= now_ms;
+        if (self.earliest_stale or passed or now_ms < self.earliest_found_ms) self.rescanEarliestLocked(now_ms);
+        const due = self.earliest_due_ms orelse return earliest;
+        return Self.earlier(earliest, due);
+    }
+
+    /// How many entries the last drain ran, those dropped not counted: zero
+    /// when it ran nothing, so a loop can tell a pass that changed nothing.
+    /// On the main thread, after `drain`.
+    ///
+    /// - `self`: the queue.
+    /// - Returns: the count.
+    pub fn ranInLastDrain(self: *const Self) usize {
+        return self.last_ran;
     }
 
     /// Takes a slot for a task about to start.
@@ -557,6 +586,7 @@ pub const TaskQueue = struct {
             defer self.lock.unlock();
             std.mem.swap(std.ArrayList(mod.TaskEntry), &dropped, &self.entries);
             self.timer_count = 0;
+            self.setEarliestLocked(null, 0);
             // Called from a callback: the drain under way frees the rest.
             for (self.draining.items[self.draining_next.load(.monotonic)..]) |*entry| entry.removed.store(true, .monotonic);
         }
@@ -580,8 +610,12 @@ pub const TaskQueue = struct {
         const end = reap: {
             self.lock.lock();
             defer self.lock.unlock();
-            // Called from a callback of the drain under way: that drain goes on.
-            if (self.draining_active) return null;
+            // Called from a callback of the drain under way: that drain goes on,
+            // and this one ran nothing.
+            if (self.draining_active) {
+                self.last_ran = 0;
+                return null;
+            }
             self.wakes.consume();
             if (self.reapStalledLocked() and self.now_ms.load(.monotonic) -| self.reap_progress_ms >= Self.reap_stall_ms) {
                 self.reapers += 1;
@@ -607,11 +641,18 @@ pub const TaskQueue = struct {
         // an owner freed earlier in this drain. The list is the drain's
         // alone until it ends: no other thread moves or grows it.
         var index: usize = 0;
+        var ran: usize = 0;
         while (index < self.draining.items.len) : (index += 1) {
             const entry = &self.draining.items[index];
             self.draining_next.store(index + 1, .monotonic);
-            if (entry.removed.load(.monotonic)) entry.discard() else entry.run(entry.context);
+            if (entry.removed.load(.monotonic)) {
+                entry.discard();
+                continue;
+            }
+            entry.run(entry.context);
+            ran += 1;
         }
+        self.last_ran = ran;
         self.endDraining();
         self.passes += 1;
         if (self.passes >= Self.compact_every) self.compact();
@@ -671,6 +712,7 @@ pub const TaskQueue = struct {
             // Saturating: a far-off timer (`maxInt`) never comes due rather than wrapping into the past.
             entry.due_ms = self.now_ms.load(.monotonic) +| delay;
             self.timer_count += 1;
+            self.earliest_due_ms = Self.earlier(self.earliest_due_ms, entry.due_ms);
         }
         self.entries.appendAssumeCapacity(entry);
         self.peak_queued = @max(self.peak_queued, self.entries.items.len);
@@ -799,6 +841,7 @@ pub const TaskQueue = struct {
         self.draining_active = true;
         if (self.timer_count == 0 and self.next_sequence == end) {
             std.mem.swap(std.ArrayList(mod.TaskEntry), &self.entries, &self.draining);
+            self.setEarliestLocked(null, 0);
             return;
         }
         // Room for them all, made off the lock, while more may be queued.
@@ -806,6 +849,7 @@ pub const TaskQueue = struct {
         const now_ms = self.now_ms.load(.monotonic);
         var kept: usize = 0;
         var timers: usize = 0;
+        var earliest: ?u64 = null;
         for (self.entries.items) |entry| {
             if (entry.removed.load(.monotonic) or (entry.sequence < end and entry.due_ms <= now_ms)) {
                 self.draining.appendAssumeCapacity(entry);
@@ -813,10 +857,13 @@ pub const TaskQueue = struct {
             }
             self.entries.items[kept] = entry;
             kept += 1;
-            if (entry.timer != 0) timers += 1;
+            if (entry.timer == 0) continue;
+            timers += 1;
+            if (entry.due_ms > now_ms) earliest = Self.earlier(earliest, entry.due_ms);
         }
         self.entries.shrinkRetainingCapacity(kept);
         self.timer_count = timers;
+        self.setEarliestLocked(earliest, now_ms);
         self.peak_queued = @max(self.peak_queued, self.draining.items.len);
     }
 
@@ -951,6 +998,51 @@ pub const TaskQueue = struct {
         }
     }
 
+    /// Marks the earliest due time for a scan when the timer it names is the
+    /// one dropped. The lock is held.
+    ///
+    /// - `self`: the queue.
+    /// - `entry`: the entry just marked removed.
+    fn noteDroppedLocked(self: *Self, entry: *const mod.TaskEntry) void {
+        if (entry.timer != 0 and entry.due_ms == self.earliest_due_ms) self.earliest_stale = true;
+    }
+
+    /// Sets the earliest due time anew from the timers queued and not yet
+    /// due, for `nextDue` when the kept one was dropped, has come due, or
+    /// the clock was set back past it. The lock is held.
+    ///
+    /// - `self`: the queue.
+    /// - `now_ms`: the clock's time.
+    fn rescanEarliestLocked(self: *Self, now_ms: u64) void {
+        var earliest: ?u64 = null;
+        for (self.entries.items) |*entry| {
+            if (entry.timer == 0 or entry.removed.load(.monotonic) or entry.due_ms <= now_ms) continue;
+            earliest = Self.earlier(earliest, entry.due_ms);
+        }
+        self.setEarliestLocked(earliest, now_ms);
+    }
+
+    /// Records the earliest due time of the timers queued, found at
+    /// `found_ms`, as no longer stale. The lock is held.
+    ///
+    /// - `self`: the queue.
+    /// - `earliest`: the earliest due time not yet due; null for none.
+    /// - `found_ms`: the clock's time it was found at; 0 with no timers queued.
+    fn setEarliestLocked(self: *Self, earliest: ?u64, found_ms: u64) void {
+        self.earliest_due_ms = earliest;
+        self.earliest_stale = false;
+        self.earliest_found_ms = found_ms;
+    }
+
+    /// The earlier of an earliest due time so far and another.
+    ///
+    /// - `earliest`: the earliest so far; null for none yet.
+    /// - `due_ms`: the due time to weigh against it.
+    /// - Returns: the earlier of the two.
+    fn earlier(earliest: ?u64, due_ms: u64) u64 {
+        return if (earliest) |due| @min(due, due_ms) else due_ms;
+    }
+
     /// The entries still to run or free: those queued, and those of the drain
     /// under way not yet taken. The lock is held.
     ///
@@ -986,6 +1078,7 @@ pub const TaskQueue = struct {
         for (self.queuedLocked()) |queued| for (queued) |*entry| {
             if (entry.removed.load(.monotonic) or !entry.matches(task, context)) continue;
             entry.removed.store(true, .monotonic);
+            self.noteDroppedLocked(entry);
             payloads = payloads or entry.drop != null;
         };
         return payloads;
