@@ -44,6 +44,7 @@ cd zigtask
 zig build            # the static library
 make test            # the unit tests
 make validate        # clean, format, lint, build, test: the pre-commit gate
+make bench           # time the queue (ReleaseFast)
 make docs            # the API docs, served locally
 ```
 
@@ -87,9 +88,9 @@ zigtask.Task.forget(self);
 
 | Call | What it does |
 | --- | --- |
-| `Task.init(io, owner, function, args)` | Runs `function(args)` on a background thread; canceled by `Task.forget(owner)`. |
+| `Task.init(io, owner, function, args)` | Runs `function(args)` on a background thread; canceled by `Task.forget(owner)`. A `function` whose first parameter is a `Task` gets its own handle there (`args` leaves it out). |
 | `Task.detached(io, function, args)` | The same, owned by no one. |
-| `Task.main(work)` | Queues a callback (`.context` and `.function`, or `.callback = cb`) or a payload (`.payload` and `.function`) for the main thread's next drain; with `.after_ms`, that long from now, returning a handle. |
+| `Task.main(work)` | Queues a callback (`.context` and `.function`, or `.callback = cb`) or a payload (`.payload` and `.function`) for the main thread's next drain; with `.after_ms`, that long from now, returning a handle; with `.task = task`, as that task's work (dropped when it is canceled). |
 | `task.cancel()` | Asks a task to stop (its blocking `std.Io` calls get `error.Canceled`), or drops a timer; never waits for a running task (one that has just returned is reaped on the spot). |
 | `task.wait()` | Blocks until a task returns: only outside the loop (a test, a `deinit` after the loop ended). |
 | `Task.forget(owner)` | Cancels the owner's tasks and drops everything queued by them or for it. |
@@ -101,6 +102,9 @@ Three rules for the work itself:
 - A task's return value is discarded; an error it returns is logged.
 - A payload handed to `Task.main` is a `*T` whose `T` has a `pub fn deinit`,
   called when it will never run (its task canceled, its owner forgotten).
+- On a fiber `std.Io` (`Kqueue`, `Uring`, `Dispatch`), a task takes its own
+  handle and hands back through it (`.task = task`): tasks share threads
+  there, so the thread cannot tell which task queued the work.
 
 ### The loop
 
@@ -109,7 +113,8 @@ The main thread's loop (or a test) runs the queue:
 - Each pass, `Task.setTime(now_ms)` then `Task.drain()`: tasks that returned
   are reaped and the work due runs, oldest first.
 - A loop that sleeps until something happens installs `Task.setWaker(wake)`,
-  called from any thread, and sleeps no longer than `Task.nextDue()`. A loop
+  called from any thread, and sleeps no longer than `Task.nextDue()`. A wake
+  stands until the next drain, so a burst of work calls the waker once. A loop
   that never sleeps needs neither.
 - As the loop ends, `Task.setWaker(null)` and `Task.discardQueued()`.
 - Tests wait on `Task.pending()`.
@@ -120,6 +125,8 @@ The main thread's loop (or a test) runs the queue:
 src/module.zig        the module's root: re-exports every type below, and is_debug
 src/task.zig          Task: the handle, and the calls that start, hand back and cancel work
 src/task_queue.zig    TaskQueue: what Task keeps between threads, one per process
+src/task_lock.zig     TaskLock: the queue's lock, a short spin then a futex sleep
+src/task_waker.zig    TaskWaker: the loop's waker, its wakes merged until a drain
 src/task_entry.zig    TaskEntry: one piece of work queued for the main thread
 src/task_slot.zig     TaskSlot: one task started
 src/task_state.zig    TaskState: how far a task has got
@@ -128,6 +135,7 @@ src/task_runner.zig   TaskRunner: the wrapper every task runs in
 src/task_payload.zig  TaskPayload: runs or frees a payload handed to Task.main
 src/task_fixture.zig  TaskFixture: what the unit tests run (test builds only)
 src/root.zig          the root `zig build docs` builds from
+bench/                the benchmark `make bench` runs (the root build only)
 ```
 
 One type per file. `Task` is the API; the rest are its internals. `TaskQueue`

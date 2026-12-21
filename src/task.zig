@@ -30,6 +30,13 @@ const mod = @import("module.zig");
 /// to the main thread through `Task.main`. A canceled task's later
 /// `Task.main` work is dropped, so a task outliving its owner never calls
 /// into freed state.
+///
+/// Work whose first parameter is a `Task` gets its own handle there (the
+/// caller passes the rest of its arguments), and hands back through it:
+/// `Task.main(.{ …, .task = task })`. Without it, `Task.main` tags work with
+/// the task the thread runs (`current_task`), which is right on a threaded
+/// `Io` but not on a fiber one (`Io.Kqueue`, `Uring`, `Dispatch`), where
+/// tasks share threads: there, a task takes its handle.
 pub const Task = struct {
     const Self = @This();
 
@@ -44,6 +51,10 @@ pub const Task = struct {
     /// only by `TaskRunner` while it runs a task.
     pub threadlocal var current_task: Self = .{};
 
+    /// How many futures `forget` takes out of the queue at a time (on the
+    /// stack, so forgetting allocates nothing).
+    const forget_batch = 16;
+
     /// Starts `function(args)` on a background thread, canceled when `owner`
     /// dies (`Task.forget(owner)`). Swift's `Task { }`, though Swift's is
     /// never canceled with its creator.
@@ -51,9 +62,10 @@ pub const Task = struct {
     /// - `io`: the scheduler: concurrently where it can, else inline.
     /// - `owner`: the caller's `self`, a pointer.
     /// - `function`: the work; its return value is discarded, an error logged.
-    /// - `args`: its arguments, as `std.Io.async` takes them.
+    ///   A first parameter of type `Task` gets the task's own handle.
+    /// - `args`: its arguments, as `std.Io.async` takes them, but for that handle.
     /// - Returns: the handle, to cancel by; discard it for fire-and-forget.
-    pub fn init(io: std.Io, owner: anytype, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Self {
+    pub fn init(io: std.Io, owner: anytype, comptime function: anytype, args: mod.TaskRunner(function).Arguments) Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
         return Self.start(io, Self.address(owner), function, args);
     }
@@ -63,9 +75,10 @@ pub const Task = struct {
     ///
     /// - `io`: the scheduler: concurrently where it can, else inline.
     /// - `function`: the work; its return value is discarded, an error logged.
-    /// - `args`: its arguments, as `std.Io.async` takes them.
+    ///   A first parameter of type `Task` gets the task's own handle.
+    /// - `args`: its arguments, as `std.Io.async` takes them, but for that handle.
     /// - Returns: the handle, to cancel by; discard it for fire-and-forget.
-    pub fn detached(io: std.Io, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Self {
+    pub fn detached(io: std.Io, comptime function: anytype, args: mod.TaskRunner(function).Arguments) Self {
         log.debug("{s}:{d} :: {s}", .{ @src().file, @src().line, @src().fn_name });
         return Self.start(io, 0, function, args);
     }
@@ -84,6 +97,8 @@ pub const Task = struct {
     ///   that will never run (its task canceled, `forget`) gets `deinit`.
     ///
     /// Work queued from inside a task is dropped once that task is canceled.
+    /// It is that task's by `.task = task` (its own handle, which work taking
+    /// one gets: right on any `Io`), else by the task this thread runs.
     ///
     /// Later (as Swift's main-actor `Task` sleeping first:
     /// `Task { @MainActor in try await Task.sleep(…); … }`), with
@@ -98,25 +113,27 @@ pub const Task = struct {
     /// its other work is: dropped when the task is canceled or its owner
     /// forgotten, even once the task has returned.
     ///
-    /// - `work`: the callback or the payload, and when.
+    /// - `work`: the callback or the payload, when, and from which task.
     /// - Returns: nothing; with `.after_ms`, the timer's handle.
     pub fn main(work: anytype) Self.MainResult(@TypeOf(work)) {
         const Work = @TypeOf(work);
         const queue = mod.TaskQueue.shared();
         const later = comptime @hasField(Work, "after_ms");
+        // Its own handle when the task passes it, as an app's callback type may hold a `task` of its own.
+        const from: Self = if (comptime @hasField(Work, "task") and @TypeOf(@field(work, "task")) == Self) work.task else Self.current_task;
         if (@hasField(Work, "payload")) {
             const Pointer = @TypeOf(work.payload);
             if (@typeInfo(Pointer) != .pointer or @typeInfo(Pointer).pointer.size != .one) @compileError("Task.main: a payload is a pointer to one value (`*T`), not " ++ @typeName(Pointer));
             if (!@hasField(Work, "function")) @compileError("Task.main: a `.payload` needs a `.function`, a `fn (*T) void` that takes it over");
             const Payload = mod.TaskPayload(@typeInfo(Pointer).pointer.child, work.function);
-            if (later) return .{ .timer = queue.schedule(work.payload, Payload.run, Payload.drop, Self.current_task, work.after_ms) };
-            queue.enqueue(work.payload, Payload.run, Payload.drop, Self.current_task);
+            if (later) return .{ .timer = queue.schedule(work.payload, Payload.run, Payload.drop, from, work.after_ms) };
+            queue.enqueue(work.payload, Payload.run, Payload.drop, from);
         } else {
             const callback = if (comptime @hasField(Work, "callback")) work.callback else work;
             const Callback = @TypeOf(callback);
-            if (!@hasField(Callback, "context") or !@hasField(Callback, "function")) @compileError("Task.main: " ++ @typeName(Work) ++ " is no shape it takes: a callback (`.context`, `.function`), `.callback = cb`, or `.payload` with `.function`, each with an optional `.after_ms`");
-            if (later) return .{ .timer = queue.schedule(callback.context, callback.function, null, Self.current_task, work.after_ms) };
-            queue.enqueue(callback.context, callback.function, null, Self.current_task);
+            if (!@hasField(Callback, "context") or !@hasField(Callback, "function")) @compileError("Task.main: " ++ @typeName(Work) ++ " is no shape it takes: a callback (`.context`, `.function`), `.callback = cb`, or `.payload` with `.function`, each with an optional `.after_ms` and `.task`");
+            if (later) return .{ .timer = queue.schedule(callback.context, callback.function, null, from, work.after_ms) };
+            queue.enqueue(callback.context, callback.function, null, from);
         }
     }
 
@@ -141,7 +158,8 @@ pub const Task = struct {
     /// written). A task that returned, or a stale handle, returns at once;
     /// one canceled, before or during the wait, is waited for as its reaper
     /// ends it. A timer's handle, or the empty handle, has no task to wait
-    /// for and returns at once.
+    /// for and returns at once. It sleeps on a futex the task's return wakes,
+    /// on the task's own `Io`.
     ///
     /// - `self`: the task.
     pub fn wait(self: *const Self) void {
@@ -149,15 +167,14 @@ pub const Task = struct {
         const io = queue.ioOf(self.*) orelse return;
         // Its future stays in its slot until it returns, so a `cancel` meanwhile
         // still hands it to a reaper and the task sees `error.Canceled`.
-        if (!self.poll(io, true)) return;
-        // Returned (resolving now), or canceled with no reaper to be had: await it here.
-        if (queue.claim(self.*)) |claimed| {
-            var future = claimed.future;
-            future.await(claimed.io);
+        queue.waitReturned(io, self.*) catch |err| {
+            log.warn("stopped waiting for a task: {s}", .{@errorName(err)});
             return;
-        }
-        // Its future is with a reaper (canceled), or the drain reaped it.
-        _ = self.poll(io, false);
+        };
+        // Returned, resolving now: awaited here, unless a reaper or the drain has it.
+        const claimed = queue.claim(self.*) orelse return;
+        var future = claimed.future;
+        future.await(claimed.io);
     }
 
     /// The owner dies: cancels every task it started (`init`) and drops every
@@ -168,11 +185,27 @@ pub const Task = struct {
     /// - `owner`: the dying owner, a pointer.
     pub fn forget(owner: anytype) void {
         const queue = mod.TaskQueue.shared();
-        var tasks = queue.forget(Self.address(owner));
-        defer queue.release(&tasks);
-        // Canceled already; each is reaped now or handed to a reaper, untraced
-        // (`forget` runs in every owner's `deinit`).
-        for (tasks.items) |*task| task.stop();
+        // Untraced: `forget` runs in every owner's `deinit`. Most owners hold no
+        // task with a future to hand out: one pass under the lock, and done.
+        if (!queue.forget(Self.address(owner))) return;
+        var batch: [Self.forget_batch]mod.TaskFuture = undefined;
+        while (true) {
+            const taken = queue.takeForgotten(Self.address(owner), &batch);
+            if (taken.len == 0) return;
+            // Those returned are awaited here; those running go to the reapers.
+            var running: usize = 0;
+            for (taken) |claimed| {
+                if (claimed.returned) {
+                    var future = claimed.future;
+                    future.await(claimed.io);
+                    continue;
+                }
+                batch[running] = claimed;
+                running += 1;
+            }
+            // No reaper to be had: the rest are canceled, their work dropped, and the drains reap them.
+            if (running != 0 and !Self.startReaper(batch[0..running])) return;
+        }
     }
 
     /// On the main thread, once a pass (the loop, or a test): reaps tasks
@@ -180,7 +213,9 @@ pub const Task = struct {
     /// first, and frees the work dropped since the last drain. Work queued
     /// meanwhile waits for the next drain.
     pub fn drain() void {
-        mod.TaskQueue.shared().drain();
+        // The reapers stalled (a task slow to end its cancel): another takes the rest.
+        const io = mod.TaskQueue.shared().drain() orelse return;
+        _ = Self.spawnReaper(io);
     }
 
     /// Sets the clock timers are due by (`Task.main` with `.after_ms`): the
@@ -216,7 +251,8 @@ pub const Task = struct {
     /// Installs what wakes the loop when work is queued for the main
     /// thread (a timer too, as it is set) or a task returns, from any thread:
     /// a loop that sleeps until something happens needs one; a loop that
-    /// never sleeps does not.
+    /// never sleeps does not. A wake stands until the next drain: work
+    /// queued meanwhile calls it no more, so a burst wakes the loop once.
     ///
     /// - `waker`: wakes the loop, safe from any thread; null for none.
     pub fn setWaker(waker: ?*const fn () void) void {
@@ -241,26 +277,7 @@ pub const Task = struct {
         if (self.timer != 0) return mod.TaskQueue.shared().cancelTimer(self.timer);
         if (self.generation == 0) return;
         const claimed = mod.TaskQueue.shared().cancel(self.*) orelse return;
-        Self.startReaper(self.*, claimed);
-    }
-
-    /// Polls a millisecond apart until the task has returned (or names no
-    /// task) or, with `or_canceled`, been canceled.
-    ///
-    /// - `self`: the task.
-    /// - `io`: what the polls sleep on: the task's own.
-    /// - `or_canceled`: whether a cancel ends the polling too.
-    /// - Returns: true once it has; false when a sleep failed (logged), the
-    ///   wait given up.
-    fn poll(self: *const Self, io: std.Io, or_canceled: bool) bool {
-        const queue = mod.TaskQueue.shared();
-        while (!queue.hasReturned(self.*) and !(or_canceled and queue.isCanceled(self.*))) {
-            io.sleep(.fromMilliseconds(1), .awake) catch |err| {
-                log.warn("stopped waiting for a task: {s}", .{@errorName(err)});
-                return false;
-            };
-        }
-        return true;
+        _ = Self.startReaper(&.{claimed});
     }
 
     /// What `main` returns for a shape: a handle with `.after_ms`, else nothing.
@@ -278,7 +295,7 @@ pub const Task = struct {
     /// - `function`: the work.
     /// - `args`: its arguments.
     /// - Returns: the handle; no task when no slot could be had, the work run inline.
-    fn start(io: std.Io, owner: usize, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) Self {
+    fn start(io: std.Io, owner: usize, comptime function: anytype, args: mod.TaskRunner(function).Arguments) Self {
         const task = mod.TaskQueue.shared().begin(io, owner) orelse {
             mod.TaskRunner(function).run(.{}, args);
             return .{};
@@ -295,7 +312,7 @@ pub const Task = struct {
     /// - `task`: the task, from `TaskQueue.begin`.
     /// - `function`: the work.
     /// - `args`: its arguments.
-    fn launch(io: std.Io, task: Self, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) void {
+    fn launch(io: std.Io, task: Self, comptime function: anytype, args: mod.TaskRunner(function).Arguments) void {
         const run = mod.TaskRunner(function).run;
         // Concurrently where the scheduler can (`async` would run inline once
         // a thread pool's async limit is reached, holding the main thread).
@@ -307,38 +324,57 @@ pub const Task = struct {
             break :fallback io.async(run, .{ task, args });
         };
         const claimed = mod.TaskQueue.shared().attach(task, future) orelse return;
-        Self.startReaper(task, claimed);
+        _ = Self.startReaper(&.{claimed});
     }
 
-    /// Hands a canceled task's future to a reaper on a thread of its own,
-    /// never inline: on the main thread `Future.cancel` would wait for the
-    /// task. With no thread to be had, the future goes back to the task's
-    /// slot and the drain after it returns reaps it (its blocking calls then
-    /// see no `error.Canceled`; its queued work is dropped all the same).
+    /// Hands canceled tasks' futures to the reapers, never canceled inline:
+    /// on the main thread `Future.cancel` would wait for the task. They
+    /// queue for the reapers running, or one started for them; with no
+    /// thread to be had, each goes back to its task's slot and the drain
+    /// after it returns reaps it (its blocking calls then see no
+    /// `error.Canceled`; its queued work is dropped all the same).
     ///
-    /// - `task`: the canceled task.
-    /// - `claimed`: its future and the `Io` it runs on.
-    fn startReaper(task: Self, claimed: mod.TaskFuture) void {
+    /// - `claimed`: the futures, each with its `Io`.
+    /// - Returns: true when the reapers have them; false when they went back.
+    fn startReaper(claimed: []const mod.TaskFuture) bool {
+        const io = (mod.TaskQueue.shared().queueReaps(claimed) catch return false) orelse return true;
+        return Self.spawnReaper(io);
+    }
+
+    /// Starts a reaper on a thread of its own, counted as running already
+    /// (`TaskQueue.queueReaps`, a drain that found the reapers stalled).
+    ///
+    /// - `io`: what it runs on: the `Io` of a future it will cancel.
+    /// - Returns: true when the futures waiting will be canceled (by it, or
+    ///   by reapers running); false when, with none left, they went back.
+    fn spawnReaper(io: std.Io) bool {
         const queue = mod.TaskQueue.shared();
-        const reaper = queue.begin(claimed.io, 0) orelse return queue.restore(task, claimed.future);
+        const reaper = queue.begin(io, 0) orelse return !queue.reaperFailed();
         const run = mod.TaskRunner(Self.reap).run;
-        const future = claimed.io.concurrent(run, .{ reaper, .{ claimed.io, claimed.future } }) catch |err| {
+        const future = io.concurrent(run, .{ reaper, .{} }) catch |err| {
             log.warn("no thread to cancel a task on, reaped once it returns: {s}", .{@errorName(err)});
             queue.abandon(reaper);
-            return queue.restore(task, claimed.future);
+            return !queue.reaperFailed();
         };
         // A reaper is never canceled, so its future is always stored.
         _ = queue.attach(reaper, future);
+        return true;
     }
 
-    /// A reaper's work: asks a canceled task's future to cancel and waits for
-    /// it, off the main thread.
-    ///
-    /// - `io`: the task's scheduler.
-    /// - `future`: the canceled task's future.
-    fn reap(io: std.Io, future: std.Io.Future(void)) void {
-        var owned = future;
-        owned.cancel(io);
+    /// A reaper's work: takes the canceled tasks' futures waiting, oldest
+    /// first, asks each to cancel and waits for it, off the main thread,
+    /// until none waits. Each task's queued work is dropped already; one
+    /// that is slow to end its cancel holds up those behind it until a
+    /// drain finds the reapers stalled and starts another
+    /// (`TaskQueue.reap_stall_ms`).
+    fn reap() void {
+        const queue = mod.TaskQueue.shared();
+        var finished = false;
+        while (queue.nextReap(finished)) |claimed| {
+            var future = claimed.future;
+            future.cancel(claimed.io);
+            finished = true;
+        }
     }
 
     /// An owner's address, which its tasks are kept under.
@@ -418,7 +454,7 @@ test "task: work that queues itself runs once a drain" {
 
 test "task: a payload is handed over whole, and one never run is freed" {
     mod.TaskFixture.reset();
-    var made: std.atomic.Value(usize) = .init(0);
+    var made: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
     _ = Task.detached(std.testing.io, mod.TaskFixture.make, .{ 7, &made });
     try mod.TaskFixture.settle(std.testing.io);
     try std.testing.expectEqual(made.load(.acquire), @intFromPtr(mod.TaskFixture.adopted.?));
@@ -466,7 +502,7 @@ test "task: a returned value is discarded and an error logged" {
 test "task: cancel returns at once, the task sees error.Canceled, and its work never runs" {
     mod.TaskFixture.reset();
     const task = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
-    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
     task.cancel();
     try mod.TaskFixture.settle(std.testing.io);
     try std.testing.expect(mod.TaskFixture.saw_cancel.load(.acquire));
@@ -496,7 +532,7 @@ test "task: an owner's death cancels its tasks and leaves detached ones running"
     const owner: u8 = 0;
     _ = Task.init(std.testing.io, &owner, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
     _ = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 5 });
-    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
     Task.forget(&owner);
     try mod.TaskFixture.settle(std.testing.io);
     try std.testing.expect(mod.TaskFixture.saw_cancel.load(.acquire));
@@ -519,7 +555,7 @@ test "task: wait blocks until the task returns, and returns at once for one that
 test "task: wait on a canceled task returns once its reaper has ended it" {
     mod.TaskFixture.reset();
     const task = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
-    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
     task.cancel();
     task.wait();
     try std.testing.expect(mod.TaskFixture.saw_cancel.load(.acquire));
@@ -602,7 +638,7 @@ test "task: a timer a task sets is dropped when the task is canceled" {
     Task.setTime(0);
     const task = Task.detached(std.testing.io, mod.TaskFixture.timed, .{ std.testing.io, 100_000 });
     // The timer is set before the first step.
-    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
     try std.testing.expectEqual(@as(?u64, 10), Task.nextDue());
     task.cancel();
     try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
@@ -690,18 +726,149 @@ test "task: discarding the queue as the loop ends frees what never ran, timers i
     try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
 }
 
-test "task: once the waker is cleared, no wake is still inside it" {
-    var queue = mod.TaskQueue{};
-    defer queue.entries.deinit(std.heap.smp_allocator);
-    queue.setWaker(mod.TaskFixture.slowWake);
+test "task: once the waker is cleared, no wake is still inside it, however busy the wakes" {
+    mod.TaskFixture.reset();
+    var waker = mod.TaskWaker{};
+    waker.install(mod.TaskFixture.slowWake);
     const overlapped = overlapped: {
-        const thread = try std.Thread.spawn(.{}, mod.TaskFixture.hammer, .{&queue});
+        const thread = try std.Thread.spawn(.{}, mod.TaskFixture.hammer, .{&waker});
+        // Run last to first: the hammering stops, then its thread is joined.
         defer thread.join();
-        for (0..2000) |_| std.atomic.spinLoopHint();
-        queue.setWaker(null);
+        defer mod.TaskFixture.stop.store(true, .release);
+        // Wakes without end: the install still returns.
+        while (mod.TaskFixture.wakes.load(.acquire) < 100) std.atomic.spinLoopHint();
+        waker.install(null);
         break :overlapped mod.TaskFixture.inside.load(.seq_cst);
     };
     try std.testing.expect(!overlapped);
+}
+
+test "task: the queue's lock lets one thread in at a time, however many contend" {
+    var lock = mod.TaskLock{};
+    var counter: usize = 0;
+    {
+        var threads: [8]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, mod.TaskFixture.contend, .{ &lock, &counter });
+        defer for (threads) |thread| thread.join();
+    }
+    try std.testing.expectEqual(@as(usize, 8 * 20_000), counter);
+    try std.testing.expectEqual(@as(u32, 0), lock.state.load(.acquire));
+}
+
+test "task: work taking its own handle gets it, and hands back through it from any thread" {
+    mod.TaskFixture.reset();
+    defer Task.setTime(0);
+    Task.setTime(0);
+    var single: std.Io.Threaded = .init_single_threaded;
+    defer single.deinit();
+    const io = single.io();
+    const owner: u8 = 0;
+    var seen: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
+    // Inline: returned before `init` returns; its args leave the handle out.
+    const task = Task.init(io, &owner, mod.TaskFixture.relay, .{&seen});
+    try std.testing.expectEqual(@as(u64, task.slot) << 32 | task.generation, seen.load(.acquire));
+    Task.drain();
+    // Set on a thread running no task, yet the task's: its owner's death drops it.
+    try std.testing.expectEqual(@as(?u64, 10), Task.nextDue());
+    Task.forget(&owner);
+    try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
+    Task.setTime(100);
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
+}
+
+test "task: work handed back through a canceled task's handle is dropped" {
+    mod.TaskFixture.reset();
+    const task = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    task.cancel();
+    // From the test's thread, which runs no task: the handle alone ties it to the task.
+    Task.main(.{ .context = null, .function = mod.TaskFixture.count, .task = task });
+    try mod.TaskFixture.settle(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
+}
+
+test "task: a task slow to end its cancel holds up the others only until a drain starts another reaper" {
+    mod.TaskFixture.reset();
+    defer Task.setTime(0);
+    Task.setTime(1000);
+    const stubborn = Task.detached(std.testing.io, mod.TaskFixture.stubborn, .{});
+    const sleeper = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
+    while (!mod.TaskFixture.stuck.load(.acquire) or mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    // Its reaper sits in the cancel, which the task ignores; the other waits behind it.
+    stubborn.cancel();
+    sleeper.cancel();
+    // Stalled: the loop learns when to call it one.
+    var polls: usize = 0;
+    while (Task.nextDue() != 1000 + mod.TaskQueue.reap_stall_ms) : (polls += 1) {
+        if (polls > 5000) return error.Timeout;
+        try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(!mod.TaskFixture.saw_cancel.load(.acquire));
+    // Past the stall, a drain starts another reaper for the one waiting.
+    Task.setTime(1000 + mod.TaskQueue.reap_stall_ms);
+    Task.drain();
+    while (!mod.TaskFixture.saw_cancel.load(.acquire)) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    try std.testing.expect(mod.TaskFixture.stuck.load(.acquire));
+    mod.TaskFixture.release.store(true, .release);
+    try mod.TaskFixture.settle(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
+}
+
+test "task: the queue's lists fit themselves to their use after a burst" {
+    mod.TaskFixture.reset();
+    const queue = mod.TaskQueue.shared();
+    var single: std.Io.Threaded = .init_single_threaded;
+    defer single.deinit();
+    const io = single.io();
+    // A burst: a thousand tasks live at once (inline, unreaped until a drain) and much work.
+    for (0..1000) |_| _ = Task.detached(io, mod.TaskFixture.valued, .{});
+    for (0..10_000) |_| Task.main(.{ .context = null, .function = mod.TaskFixture.count });
+    const stale = Task.detached(io, mod.TaskFixture.valued, .{});
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 10_000), mod.TaskFixture.calls);
+    try std.testing.expect(queue.slots.items.len >= 1000);
+    // Two fittings: the first sees the burst's peak, the second the quiet since.
+    for (0..2 * mod.TaskQueue.compact_every) |_| Task.drain();
+    try std.testing.expect(queue.slots.items.len < 1000);
+    try std.testing.expect(queue.slots.capacity < 1000);
+    try std.testing.expect(queue.entries.capacity + queue.draining.capacity < 10_000);
+    // A handle to a trimmed slot names nothing, nor a task taking it again.
+    stale.cancel();
+    const fresh = Task.detached(io, mod.TaskFixture.valued, .{});
+    try std.testing.expect(fresh.generation != stale.generation);
+    Task.drain();
+    try std.testing.expect(!Task.pending());
+}
+
+test "task: a burst of work wakes the loop once, and again only after a drain" {
+    mod.TaskFixture.reset();
+    Task.setWaker(mod.TaskFixture.wake);
+    defer Task.setWaker(null);
+    for (0..100) |_| Task.main(.{ .context = null, .function = mod.TaskFixture.count });
+    try std.testing.expectEqual(@as(usize, 1), mod.TaskFixture.wakes.load(.acquire));
+    Task.drain();
+    try std.testing.expectEqual(@as(usize, 100), mod.TaskFixture.calls);
+    Task.main(.{ .context = null, .function = mod.TaskFixture.count });
+    try std.testing.expectEqual(@as(usize, 2), mod.TaskFixture.wakes.load(.acquire));
+    Task.drain();
+}
+
+test "task: a future given back after its task was reaped is awaited, not lost" {
+    mod.TaskFixture.reset();
+    const queue = mod.TaskQueue.shared();
+    const task = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 20 });
+    // As `Task.cancel` does: the future taken out for a reaper.
+    const claimed = queue.cancel(task).?;
+    // The task returns and a drain frees its slot before the future comes back.
+    while (!queue.hasReturned(task)) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+    Task.drain();
+    // No reaper to be had: given back, to no slot.
+    queue.restore(claimed);
+    try std.testing.expect(!Task.pending());
+    // Canceled: its deferred `Task.main` was dropped.
+    try mod.TaskFixture.settle(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
 }
 
 test "task: a timer cancelled by an earlier callback in the same drain does not run" {
@@ -754,15 +921,15 @@ test "task: a waker that uninstalls itself returns rather than waiting for its o
 test "task: a cancel while another thread waits still cancels the task" {
     mod.TaskFixture.reset();
     const task = Task.detached(std.testing.io, mod.TaskFixture.sleeper, .{ std.testing.io, 100_000 });
-    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    while (mod.TaskFixture.steps.load(.acquire) == 0) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
     {
         const waiter = try std.Thread.spawn(.{}, mod.TaskFixture.waitOn, .{task});
         // Run last to first: the cancel ends the wait, then the waiter is joined.
         defer waiter.join();
         defer task.cancel();
         // Its thread is about to wait: give it time to be inside the wait.
-        while (!mod.TaskFixture.waiting.load(.acquire)) try std.testing.io.sleep(.fromMilliseconds(1), .awake);
-        try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        while (!mod.TaskFixture.waiting.load(.acquire)) try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
+        try std.testing.io.sleep(std.Io.Duration.fromMilliseconds(5), .awake);
     }
     try std.testing.expect(mod.TaskFixture.saw_cancel.load(.acquire));
     try std.testing.expect(mod.TaskFixture.steps.load(.acquire) < 100_000);
@@ -770,7 +937,7 @@ test "task: a cancel while another thread waits still cancels the task" {
     try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.calls);
 }
 
-test "task: work dropped is freed at the next drain, off the lock, and wakes the loop for it" {
+test "task: work dropped is freed at the next drain, off the lock, and wakes the loop for it once" {
     mod.TaskFixture.reset();
     defer Task.setTime(0);
     defer Task.setWaker(null);
@@ -780,8 +947,9 @@ test "task: work dropped is freed at the next drain, off the lock, and wakes the
     Task.setWaker(mod.TaskFixture.wake);
     Task.forget(payload);
     try std.testing.expectEqual(@as(usize, 1), mod.TaskFixture.wakes.load(.acquire));
+    // A wake stands until a drain: the loop is not woken twice.
     timer.cancel();
-    try std.testing.expectEqual(@as(usize, 2), mod.TaskFixture.wakes.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), mod.TaskFixture.wakes.load(.acquire));
     // Dropped: no timer due, not yet freed, but pending: a drain has them to free.
     try std.testing.expectEqual(@as(?u64, null), Task.nextDue());
     try std.testing.expectEqual(@as(usize, 0), mod.TaskFixture.dropped);

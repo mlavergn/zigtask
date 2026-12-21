@@ -35,12 +35,54 @@ const Config = struct {
             return error.MacosMinTooLow;
         }
     }
+
+    /// Declares the benchmark (`bench`, always ReleaseFast, on its own
+    /// optimized copy of the library) and compiles its module's tests into
+    /// `test`. The root build alone calls it, so a package taking the library
+    /// builds no executable (ZIGSTYLE B.4.e).
+    ///
+    /// - `self`: the build's configuration.
+    /// - `b`: the build graph.
+    /// - `module`: the library module, for the benchmark's tests.
+    /// - `tests_step`: the `test` step its tests join.
+    fn addBench(self: *const Self, b: *std.Build, module: *std.Build.Module, tests_step: *std.Build.Step) void {
+        const bench_lib = b.createModule(.{
+            .root_source_file = b.path("src/module.zig"),
+            .target = self.target,
+            .optimize = .ReleaseFast,
+        });
+        const bench_module = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = self.target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = self.name, .module = bench_lib }},
+        });
+        const bench = b.addExecutable(.{
+            .name = b.fmt("{s}-bench", .{self.name}),
+            .root_module = bench_module,
+        });
+        const bench_run = b.addRunArtifact(bench);
+        // Timings are never cached.
+        bench_run.has_side_effects = true;
+        const bench_step = b.step("bench", "Time the queue: contention, tasks, idle passes, forgets, waits (ReleaseFast)");
+        bench_step.dependOn(&bench_run.step);
+
+        const bench_tests_module = b.createModule(.{
+            .root_source_file = b.path("bench/module.zig"),
+            .target = self.target,
+            .optimize = self.optimize,
+            .imports = &.{.{ .name = self.name, .module = module }},
+        });
+        const bench_tests_run = b.addRunArtifact(b.addTest(.{ .root_module = bench_tests_module }));
+        bench_tests_run.has_side_effects = true;
+        tests_step.dependOn(&bench_tests_run.step);
+    }
 };
 
 /// Declares the zigtask library: the `zigtask` module, the static library
 /// (`lib`), the unit tests (`test`, filtered by `-Dtest-filter`) and the docs
-/// (`docs`, `docs-serve`). A library only, with no executable, so a package taking
-/// it fetches nothing else (ZIGSTYLE B.4.e).
+/// (`docs`, `docs-serve`); the root build alone adds the benchmark (`bench`).
+/// A package taking it builds no executable and fetches nothing else (ZIGSTYLE B.4.e).
 ///
 /// - `b`: the build graph the steps and options are registered on.
 /// - Returns: nothing on success; propagates errors from option parsing, the
@@ -75,8 +117,11 @@ pub fn build(b: *std.Build) !void {
 
     const lib = b.addLibrary(.{ .name = cfg.name, .root_module = module, .linkage = .static });
 
-    // The macOS SDK, resolved once for both libraries.
-    var xcode: ?zigbuildx.Xcode = if (builtin.os.tag == .macos) try zigbuildx.Xcode.init(b) else null;
+    // The macOS SDK, resolved once for both libraries, for a macOS target only:
+    // the module is the one consumers import, so its framework path reaches
+    // their link too, where a macOS SDK ahead of a tvOS or iOS one leaves every
+    // framework symbol unresolved.
+    var xcode: ?zigbuildx.Xcode = if (builtin.os.tag == .macos and cfg.target.result.os.tag == .macos) try zigbuildx.Xcode.init(b) else null;
     if (xcode) |*sdk| {
         try sdk.resolve();
         sdk.addFrameworkPath(lib.root_module);
@@ -96,6 +141,11 @@ pub fn build(b: *std.Build) !void {
     // force tests to run on every test run
     tests_run.has_side_effects = true;
     tests_step.dependOn(&tests_run.step);
+
+    // -------------------------------------------------------------------------
+    // Bench: the root build only.
+
+    if (b.isRoot()) cfg.addBench(b, module, tests_step);
 
     // -------------------------------------------------------------------------
     // Docs

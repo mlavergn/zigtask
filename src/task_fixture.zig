@@ -25,19 +25,25 @@ pub const TaskFixture = struct {
     /// How many entries `order` holds.
     pub var order_count: usize = 0;
     /// Steps a sleeping task took before it ended.
-    pub var steps: std.atomic.Value(usize) = .init(0);
+    pub var steps: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
     /// Whether a sleeping task saw `error.Canceled`.
-    pub var saw_cancel: std.atomic.Value(bool) = .init(false);
+    pub var saw_cancel: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
     /// Where a payload was adopted, if one was.
     pub var adopted: ?*Self = null;
     /// How many payloads were freed unrun.
     pub var dropped: usize = 0;
     /// Wakes the counting waker got.
-    pub var wakes: std.atomic.Value(usize) = .init(0);
+    pub var wakes: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
     /// Whether a wake is inside the slow waker.
-    pub var inside: std.atomic.Value(bool) = .init(false);
+    pub var inside: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
     /// Whether `waitOn`'s thread is about to wait.
-    pub var waiting: std.atomic.Value(bool) = .init(false);
+    pub var waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    /// Whether `hammer` should stop.
+    pub var stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    /// Whether `stubborn` is running.
+    pub var stuck: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    /// Whether `stubborn` may return.
+    pub var release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
     /// A payload on the testing allocator, freed by `adopt` or `deinit`.
     ///
@@ -70,6 +76,9 @@ pub const TaskFixture = struct {
         Self.dropped = 0;
         Self.wakes.store(0, .release);
         Self.waiting.store(false, .release);
+        Self.stop.store(false, .release);
+        Self.stuck.store(false, .release);
+        Self.release.store(false, .release);
     }
 
     /// Drains until nothing is pending, as the loop would.
@@ -81,7 +90,7 @@ pub const TaskFixture = struct {
         while (mod.Task.pending()) : (polls += 1) {
             if (polls > 5000) return error.Timeout;
             mod.Task.drain();
-            try io.sleep(.fromMilliseconds(1), .awake);
+            try io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
         }
     }
 
@@ -178,8 +187,9 @@ pub const TaskFixture = struct {
     }
 
     /// A waker that dawdles, to catch `setWaker` returning while one is
-    /// inside it.
+    /// inside it; it counts its wakes.
     pub fn slowWake() void {
+        _ = Self.wakes.fetchAdd(1, .acq_rel);
         Self.inside.store(true, .seq_cst);
         for (0..200) |_| std.atomic.spinLoopHint();
         Self.inside.store(false, .seq_cst);
@@ -191,11 +201,29 @@ pub const TaskFixture = struct {
         mod.Task.setWaker(null);
     }
 
-    /// Queues work many times from another thread, each queuing waking.
+    /// Wakes and consumes the wake, as a busy producer and a loop that
+    /// drains would, from another thread until `stop`, so every wake calls
+    /// the waker.
     ///
-    /// - `queue`: the queue.
-    pub fn hammer(queue: *mod.TaskQueue) void {
-        for (0..2000) |_| queue.enqueue(null, Self.count, null, .{});
+    /// - `waker`: the waker.
+    pub fn hammer(waker: *mod.TaskWaker) void {
+        while (!Self.stop.load(.acquire)) {
+            waker.wake();
+            waker.consume();
+        }
+    }
+
+    /// Counts up under the lock many times, from one of several threads,
+    /// so they contend and some sleep on it.
+    ///
+    /// - `lock`: the lock.
+    /// - `counter`: what each counts up, under the lock alone.
+    pub fn contend(lock: *mod.TaskLock, counter: *usize) void {
+        for (0..20_000) |_| {
+            lock.lock();
+            defer lock.unlock();
+            counter.* += 1;
+        }
     }
 
     // Tasks
@@ -209,7 +237,7 @@ pub const TaskFixture = struct {
     pub fn sleeper(io: std.Io, step_count: usize) !void {
         defer mod.Task.main(.{ .context = null, .function = Self.count });
         for (0..step_count) |_| {
-            io.sleep(.fromMilliseconds(1), .awake) catch |err| {
+            io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch |err| {
                 Self.saw_cancel.store(true, .release);
                 return err;
             };
@@ -226,9 +254,36 @@ pub const TaskFixture = struct {
     pub fn timed(io: std.Io, step_count: usize) !void {
         _ = mod.Task.main(.{ .callback = .{ .context = null, .function = Self.count }, .after_ms = 10 });
         for (0..step_count) |_| {
-            try io.sleep(.fromMilliseconds(1), .awake);
+            try io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
             _ = Self.steps.fetchAdd(1, .acq_rel);
         }
+    }
+
+    /// A task that ignores its cancel (no `Io` call to see it at) until
+    /// `release`, as long computing does.
+    pub fn stubborn() void {
+        Self.stuck.store(true, .release);
+        while (!Self.release.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
+
+    /// A task taking its own handle: records it, then has another thread,
+    /// which runs no task, set a counting timer 10 ms off through it, as a
+    /// task's fiber resumed on another thread would.
+    ///
+    /// - `task`: its own handle.
+    /// - `seen`: where the handle is recorded, as slot and generation.
+    /// - Returns: nothing; the thread's spawn error.
+    pub fn relay(task: mod.Task, seen: *std.atomic.Value(u64)) !void {
+        seen.store(@as(u64, task.slot) << 32 | task.generation, .release);
+        const thread = try std.Thread.spawn(.{}, Self.relayed, .{task});
+        thread.join();
+    }
+
+    /// Sets a counting timer 10 ms off through `task`'s handle (`relay`).
+    ///
+    /// - `task`: the task it is set for.
+    pub fn relayed(task: mod.Task) void {
+        _ = mod.Task.main(.{ .callback = .{ .context = null, .function = Self.count }, .task = task, .after_ms = 10 });
     }
 
     /// Waits on `task` from another thread.

@@ -26,8 +26,10 @@ pub const TaskEntry = struct {
     /// Its place in queuing order, so a drain runs only what was queued before it began.
     sequence: u64 = 0,
     /// Dropped (`forget`, `cancel`, `cancelTimer`): it never runs, and the
-    /// next drain frees it (`discard`) on the main thread.
-    removed: bool = false,
+    /// next drain frees it (`discard`) on the main thread. Atomic: marked
+    /// under the queue's lock, read by the drain without it as it runs the
+    /// entries it took.
+    removed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// Whether `task` queued it, or its context (or its task's owner) is
     /// `context`: what `cancel` and `forget` drop.

@@ -18,6 +18,10 @@ pub const is_debug = builtin.mode == .debug;
 pub const Task = @import("task.zig").Task;
 /// The work queued for the main thread and the tasks started, behind one lock: `Task`'s state.
 pub const TaskQueue = @import("task_queue.zig").TaskQueue;
+/// The lock `TaskQueue` keeps its lists behind.
+pub const TaskLock = @import("task_lock.zig").TaskLock;
+/// What wakes the loop: the waker it installs, and the wakes in flight through it.
+pub const TaskWaker = @import("task_waker.zig").TaskWaker;
 /// A task's future taken out of the list: for a canceled task's reaper, or `Task.wait`.
 pub const TaskFuture = @import("task_future.zig").TaskFuture;
 /// One piece of work queued for the main thread, as `TaskQueue` keeps it.
@@ -40,6 +44,8 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("task.zig");
     _ = @import("task_queue.zig");
+    _ = @import("task_lock.zig");
+    _ = @import("task_waker.zig");
     _ = @import("task_future.zig");
     _ = @import("task_entry.zig");
     _ = @import("task_slot.zig");

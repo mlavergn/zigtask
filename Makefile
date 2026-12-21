@@ -8,14 +8,14 @@
 ###############################################
 
 # Source roots `make format` and `make lint` cover; set before the include.
-ZIG_DIRS := src
+ZIG_DIRS := src bench
 
 # Optional include to extend the makefile targets
 -include ../styleguide/Makefile.in
 
 .DEFAULT_GOAL := all
 
-.PHONY: all build dist targets test docs tag st open github clone claude clean
+.PHONY: all build dist targets test bench docs tag st open github clone claude clean
 
 # ---------------------------------------------
 # Configuration
@@ -59,6 +59,10 @@ targets:
 # Run the unit test suite.
 test:
 	zig build test --summary all
+
+# Time the queue (ReleaseFast): contention, tasks, idle passes, forgets, waits.
+bench:
+	zig build bench
 
 # ---------------------------------------------
 # Documentation
